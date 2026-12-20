@@ -1,0 +1,22 @@
+name: collect-bases
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: collect-bases
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Collect
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+        run: node collect.mjs

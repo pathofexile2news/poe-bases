@@ -1,0 +1,166 @@
+// Сбор цен белых баз PoE 2 с торговой площадки GGG (trade2) для @PoEstatsBot.
+// Запускается GitHub Actions по расписанию: берёт состояние у воркера, опрашивает самые просроченные базы
+// (с соблюдением лимитов GGG) и отправляет обновлённые записи воркеру. Секретов в файле нет:
+// адрес воркера и ключ приходят из переменных окружения WORKER_URL и PUSH_KEY (секреты репозитория).
+const WORKER = (process.env.WORKER_URL || "").replace(/\/+$/, "");
+const KEY = process.env.PUSH_KEY || "";
+if (!WORKER || !KEY) { console.error("нет WORKER_URL / PUSH_KEY"); process.exit(1); }
+
+const UA = "PoEstatsBot/1.0 (price tracker for a Telegram channel, contact: pathofexile2news)";
+const EVERY = { S: 3600e3, A: 3 * 3600e3, B: 6 * 3600e3, C: 24 * 3600e3 };
+const HOT_MS = 3 * 86400e3, SPIKE_MS = 6 * 3600e3;
+const ILVL = 82, LOW = [81, 80], LOW_EVERY = 24 * 3600e3, LOW_PER_RUN = 3;
+const PER_RUN = 40, PAUSE = 3500, MAX_MS = 8 * 60e3, MAX_SEARCH = 36;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const t0 = Date.now();
+const tier = (v, now) => (v.s && now < v.s ? "S" : v.a && now < v.a ? "A" : v.n === 0 || v.bad ? "C" : "B");
+const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+// лимиты GGG: короткое окно (до 10 с) — просто ждём, более длинное занято на 80% — останавливаемся
+let wait = 0, raw = "";
+function check(h) {
+  let stop = false; raw = "";
+  for (const k of ["ip", "account"]) {
+    const lim = (h.get("x-rate-limit-" + k) || "").split(",");
+    const stt = (h.get("x-rate-limit-" + k + "-state") || "").split(",");
+    if (h.get("x-rate-limit-" + k)) raw += k + " " + lim.join(",") + " | " + stt.join(",") + "; ";
+    for (let i = 0; i < lim.length; i++) {
+      const [L, P] = lim[i].split(":").map(Number), U = Number((stt[i] || "").split(":")[0]);
+      if (L > 0 && U / L >= 0.8) { if (P <= 10) wait = Math.max(wait, P * 1000 + 500); else stop = true; }
+    }
+  }
+  return stop;
+}
+const pause = async () => { const w = wait; wait = 0; await sleep(PAUSE + w); };
+
+async function main() {
+  const r0 = await fetch(WORKER + "/api/bases-state", { headers: { "x-push-key": KEY } });
+  if (!r0.ok) throw new Error("state HTTP " + r0.status);
+  const { st, rates, names: listNames } = await r0.json();
+  st.items = st.items || {};
+  const now = Date.now();
+  if (st.until && now < st.until) { console.log("пауза GGG ещё " + Math.ceil((st.until - now) / 60000) + " мин"); return; }
+  const hdr = { "User-Agent": UA, Accept: "application/json" };
+  const out = { items: {}, codes: {}, why: "", until: 0, league: st.league || "" };
+
+  // лига
+  const lr = await fetch("https://www.pathofexile.com/api/trade2/data/leagues", { headers: hdr });
+  if (!lr.ok) { out.why = "лиги: HTTP " + lr.status; out.codes["лиги HTTP " + lr.status] = 1; return push(out); }
+  const ls = ((await lr.json()).result || []).map((x) => x.id).filter((x) => !/^(HC|SSF|Standard|Hardcore)/i.test(x) && !/ssf/i.test(x));
+  if (!ls.length) { out.why = "список лиг пуст"; return push(out); }
+  if (st.league && st.league !== ls[0]) st.items = {}; // новая лига: старые цены не нужны
+  st.league = out.league = ls[0];
+
+  const names = listNames && listNames.length ? listNames : Object.keys(st.items);
+  let searches = 0;
+  const room = () => searches < MAX_SEARCH && Date.now() - t0 < MAX_MS;
+  const search = async (base, filt) => {
+    searches++;
+    const q = { query: { status: { option: "online" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } } } }, sort: { price: "asc" } };
+    return fetch("https://www.pathofexile.com/api/trade2/search/" + encodeURIComponent(st.league), { method: "POST", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(q) });
+  };
+  const fetchLots = (sj) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(0, 10).join(",") + "?query=" + sj.id, { headers: hdr });
+  const prices = async (fr, rec) => {
+    const ps = [];
+    for (const x of (await fr.json()).result || []) {
+      const p = x && x.listing && x.listing.price, rt = p && (p.currency === "divine" ? 1 : rates[p.currency]);
+      if (p && rt && p.amount > 0) ps.push(p.amount / rt);
+      const ic = x && x.item && x.item.icon;
+      if (rec && ic && !rec.i) rec.i = String(ic).replace(/^https:\/\/web\.poecdn\.com\/gen\/image\//, "");
+    }
+    return ps.sort((x, y) => x - y);
+  };
+  const limited429 = (resp) => { const ra = Number(resp.headers.get("retry-after")) || 60; out.until = Date.now() + Math.min(ra, 7200) * 1000; out.why = "GGG 429, retry-after " + resp.headers.get("retry-after"); };
+  const codeOf = (c) => { out.codes["HTTP " + c] = (out.codes["HTTP " + c] || 0) + 1; };
+  let stopAll = false;
+
+  // 1) дорогие базы: цена ilvl 81 и 80 (раз в сутки)
+  const lowDue = [];
+  for (const b of names) {
+    const v = st.items[b];
+    if (!v || v.bad || !(v.a > now) || !(v.mn >= 1)) continue;
+    for (const lv of LOW) { const r = (now - ((v.l && v.l[lv] && v.l[lv].t) || 0)) / LOW_EVERY; if (r >= 0.9) lowDue.push({ b, lv, r }); }
+  }
+  lowDue.sort((x, y) => y.r - x.r);
+  for (const { b, lv } of lowDue.slice(0, LOW_PER_RUN)) {
+    if (!room() || stopAll) break;
+    const rec = out.items[b] || { ...st.items[b] }, lo = { ...((rec.l || {})[lv] || {}) };
+    const save = () => { out.items[b] = { ...rec, l: { ...(rec.l || {}), [lv]: lo } }; };
+    const sr = await search(b, { min: lv, max: lv });
+    if (sr.status === 429) { limited429(sr); stopAll = true; break; }
+    lo.t = Date.now();
+    if (!sr.ok) { codeOf(sr.status); save(); await pause(); continue; }
+    const sj = await sr.json();
+    lo.n = sj.total || 0;
+    let stop = check(sr.headers), ok = !sj.total;
+    if (sj.id && sj.total && !stop) {
+      await pause();
+      const fr = await fetchLots(sj);
+      if (fr.status === 429) { limited429(fr); save(); stopAll = true; break; }
+      if (fr.ok) { const ps = await prices(fr, null); if (ps.length) { lo.mn = Number(ps[0].toPrecision(4)); ok = true; } stop = stop || check(fr.headers); }
+    }
+    if (ok) { lo.u = Date.now(); if (!sj.total) lo.mn = null; }
+    save();
+    if (stop) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; stopAll = true; break; }
+    await pause();
+  }
+
+  // 2) основной список: самые просроченные
+  const due = names.map((b) => {
+    const v = st.items[b] || {};
+    const r = (now - (v.t || 0)) / EVERY[tier(v, now)];
+    const noIc = v.n > 0 && !v.i && !v.bad && now - (v.t || 0) > 30 * 60e3;
+    return { b, r: r + (noIc ? 1 : 0), ok: r >= 0.9 || noIc };
+  }).filter((x) => x.ok).sort((x, y) => y.r - x.r).slice(0, PER_RUN);
+  for (const { b: base } of stopAll ? [] : due) {
+    if (!room()) break;
+    const old = out.items[base] || st.items[base] || {};
+    const soon = () => Date.now() - 0.8 * EVERY[tier(old, Date.now())];
+    const sr = await search(base, { min: ILVL });
+    if (sr.status === 429) { limited429(sr); break; }
+    if (sr.status === 400) { out.items[base] = { ...old, t: Date.now(), bad: Date.now() }; await pause(); continue; }
+    if (!sr.ok) { codeOf(sr.status); out.items[base] = { ...old, t: soon() }; await pause(); continue; }
+    const sj = await sr.json();
+    const rec = { ...old, n: sj.total || 0, t: Date.now() };
+    delete rec.bad;
+    let stop = check(sr.headers), okData = !sj.total;
+    if (sj.id && sj.total && !stop) {
+      await pause();
+      const fr = await fetchLots(sj);
+      if (fr.status === 429) { limited429(fr); out.items[base] = { ...old, t: soon() }; break; }
+      if (fr.ok) {
+        const ps = await prices(fr, rec);
+        if (ps.length) { rec.c = ps.length; rec.mn = Number(ps[0].toPrecision(4)); rec.md = Number(median(ps).toPrecision(4)); okData = true; }
+        stop = stop || check(fr.headers);
+      } else codeOf(fr.status);
+    }
+    if (!okData && sj.total) rec.t = soon();
+    if (okData) {
+      rec.u = Date.now();
+      if (rec.mn != null && sj.total) {
+        const dy = Math.floor(Date.now() / 86400e3), h = (old.h || []).filter((e) => e[0] > dy - 8);
+        if (h.length && h[h.length - 1][0] === dy) h[h.length - 1][1] = rec.mn; else h.push([dy, rec.mn]);
+        rec.h = h;
+      }
+      if (!sj.total) { rec.mn = null; rec.md = null; rec.c = 0; }
+      if (rec.mn != null) {
+        if (rec.mn >= 1) rec.a = Date.now() + HOT_MS;
+        if (old.mn > 0 && old.t > 0 && rec.mn >= old.mn * 3 && rec.mn >= 0.2) { rec.a = Date.now() + HOT_MS; rec.s = Date.now() + SPIKE_MS; }
+      }
+    } else if (!sj.total) rec.n = old.n;
+    out.items[base] = rec;
+    if (stop) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; break; }
+    await pause();
+  }
+  out.searches = searches;
+  return push(out);
+}
+
+async function push(out) {
+  out.why = out.why || "ok (GitHub), запросов поиска: " + (out.searches || 0);
+  const r = await fetch(WORKER + "/api/bases-push", { method: "POST", headers: { "x-push-key": KEY, "content-type": "application/json" }, body: JSON.stringify(out) });
+  console.log("итог:", out.why, "| обновлено баз:", Object.keys(out.items).length, "| ответ воркера:", r.status);
+  if (!r.ok) throw new Error("push HTTP " + r.status);
+}
+
+main().catch((e) => { console.error("ошибка:", e && e.message || e); process.exit(1); });

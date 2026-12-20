@@ -39,7 +39,8 @@ async function main() {
   const { st, rates, names: listNames } = await r0.json();
   st.items = st.items || {};
   const now = Date.now();
-  if (st.until && now < st.until) { console.log("пауза GGG ещё " + Math.ceil((st.until - now) / 60000) + " мин"); return; }
+  // паузу учитываем только свою: пауза воркера Cloudflare относится к другому IP
+  if (st.until && now < st.until && st.dbg && st.dbg.src === "github") { console.log("пауза GGG ещё " + Math.ceil((st.until - now) / 60000) + " мин"); return; }
   const hdr = { "User-Agent": UA, Accept: "application/json" };
   const out = { items: {}, codes: {}, why: "", until: 0, league: st.league || "" };
 

@@ -71,7 +71,7 @@ async function main() {
     }
     return ps.sort((x, y) => x - y);
   };
-  const limited429 = (resp) => { const ra = Number(resp.headers.get("retry-after")) || 60; out.until = Date.now() + Math.min(ra, 7200) * 1000; out.why = "GGG 429, retry-after " + resp.headers.get("retry-after"); };
+  const limited429 = (resp) => { const ra = Number(resp.headers.get("retry-after")) || 60; out.until = Date.now() + Math.min(ra, 7200) * 1000; check(resp.headers); out.why = "GGG 429, retry-after " + resp.headers.get("retry-after") + " | " + (resp.headers.get("x-rate-limit-policy") || "?") + " | " + raw; };
   const codeOf = (c) => { out.codes["HTTP " + c] = (out.codes["HTTP " + c] || 0) + 1; };
   let stopAll = false;
 

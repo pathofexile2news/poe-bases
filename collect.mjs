@@ -11,6 +11,8 @@ const EVERY = { S: 3600e3, A: 3 * 3600e3, B: 6 * 3600e3, C: 24 * 3600e3 };
 const HOT_MS = 3 * 86400e3, SPIKE_MS = 6 * 3600e3;
 const ILVL = 82, LOW = [81, 80], LOW_EVERY = 24 * 3600e3, LOW_PER_RUN = 3;
 const PER_RUN = 40, PAUSE = 3500, MAX_MS = 8 * 60e3, MAX_SEARCH = 36;
+// окна «выставлено на торговле»: сначала последний час, если лотов меньше MINLOTS — сутки, потом без ограничения
+const WIN = ["1hour", "1day", null], MINLOTS = 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const tier = (v, now) => (v.s && now < v.s ? "S" : v.a && now < v.a ? "A" : v.n === 0 || v.bad ? "C" : "B");
@@ -55,9 +57,10 @@ async function main() {
   const names = listNames && listNames.length ? listNames : Object.keys(st.items);
   let searches = 0;
   const room = () => searches < MAX_SEARCH && Date.now() - t0 < MAX_MS;
-  const search = async (base, filt) => {
+  const search = async (base, filt, idx) => {
     searches++;
     const q = { query: { status: { option: "available" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } } } }, sort: { price: "asc" } };
+    if (idx) q.query.filters.trade_filters = { filters: { indexed: { option: idx } } };
     return fetch("https://www.pathofexile.com/api/trade2/search/" + encodeURIComponent(st.league), { method: "POST", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(q) });
   };
   const fetchLots = (sj) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(0, 10).join(",") + "?query=" + sj.id, { headers: hdr });
@@ -113,25 +116,43 @@ async function main() {
     const noIc = v.n > 0 && !v.i && !v.bad && now - (v.t || 0) > 30 * 60e3;
     return { b, r: r + (noIc ? 1 : 0), ok: r >= 0.9 || noIc };
   }).filter((x) => x.ok).sort((x, y) => y.r - x.r).slice(0, PER_RUN);
+  let winOK = true; // если GGG не принял фильтр времени (HTTP 400), до конца запуска работаем без него
   for (const { b: base } of stopAll ? [] : due) {
     if (!room()) break;
     const old = out.items[base] || st.items[base] || {};
     const soon = () => Date.now() - 0.8 * EVERY[tier(old, Date.now())];
-    const sr = await search(base, { min: ILVL });
-    if (sr.status === 429) { limited429(sr); break; }
-    if (sr.status === 400) { out.items[base] = { ...old, t: Date.now(), bad: Date.now() }; await pause(); continue; }
-    if (!sr.ok) { codeOf(sr.status); out.items[base] = { ...old, t: soon() }; await pause(); continue; }
-    const sj = await sr.json();
-    const rec = { ...old, n: sj.total || 0, t: Date.now() };
+    // лестница окон: час → сутки → всё; берём первое, где лотов не меньше MINLOTS
+    let best = null, r429 = null, hard = null, stopW = false;
+    for (let w = 0; w < WIN.length; w++) {
+      if (WIN[w] && !winOK) continue;
+      if (best && (!room() || stopW)) break;
+      const r = await search(base, { min: ILVL }, WIN[w]);
+      if (r.status === 429) { r429 = r; break; }
+      if (r.status === 400 && WIN[w]) { codeOf(400); winOK = false; await pause(); continue; }
+      if (!r.ok) { hard = r; break; }
+      const j = await r.json();
+      best = { sr: r, sj: j, w };
+      stopW = check(r.headers);
+      if ((j.total || 0) >= MINLOTS || !WIN[w]) break;
+      await pause();
+    }
+    if (r429) { limited429(r429); break; }
+    if (hard && hard.status === 400) { out.items[base] = { ...old, t: Date.now(), bad: Date.now() }; await pause(); continue; }
+    if (!best) { if (hard) codeOf(hard.status); out.items[base] = { ...old, t: soon() }; await pause(); continue; }
+    // лестница оборвалась (лимит/время) на узком окне без лотов: это не «лотов нет», результат не принимаем
+    if (best.w < 2 && !(best.sj.total > 0)) { out.items[base] = { ...old, t: soon() }; if (stopW) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; break; } continue; }
+    const sj = best.sj;
+    const rec = { ...old, n: sj.total || 0, t: Date.now(), w: best.w };
     delete rec.bad;
-    let stop = check(sr.headers), okData = !sj.total;
+    let stop = stopW, okData = !sj.total;
     if (sj.id && sj.total && !stop) {
       await pause();
       const fr = await fetchLots(sj);
       if (fr.status === 429) { limited429(fr); out.items[base] = { ...old, t: soon() }; break; }
       if (fr.ok) {
         const ps = await prices(fr, rec);
-        if (ps.length) { rec.c = ps.length; rec.mn = Number(ps[0].toPrecision(4)); rec.md = Number(median(ps).toPrecision(4)); okData = true; }
+        // главная цена mn = медиана до 10 самых дешёвых лотов окна (выбросы не влияют), md = самый дешёвый лот
+        if (ps.length) { rec.c = ps.length; rec.md = Number(ps[0].toPrecision(4)); rec.mn = Number(median(ps).toPrecision(4)); okData = true; }
         stop = stop || check(fr.headers);
       } else codeOf(fr.status);
     }
@@ -139,14 +160,15 @@ async function main() {
     if (okData) {
       rec.u = Date.now();
       if (rec.mn != null && sj.total) {
-        const dy = Math.floor(Date.now() / 86400e3), h = (old.h || []).filter((e) => e[0] > dy - 8);
+        // старая история была по минимальной цене: при переходе на медиану начинаем заново
+        const dy = Math.floor(Date.now() / 86400e3), h = (old.w == null ? [] : (old.h || [])).filter((e) => e[0] > dy - 8);
         if (h.length && h[h.length - 1][0] === dy) h[h.length - 1][1] = rec.mn; else h.push([dy, rec.mn]);
         rec.h = h;
       }
       if (!sj.total) { rec.mn = null; rec.md = null; rec.c = 0; }
       if (rec.mn != null) {
         if (rec.mn >= 1) rec.a = Date.now() + HOT_MS;
-        if (old.mn > 0 && old.t > 0 && rec.mn >= old.mn * 3 && rec.mn >= 0.2) { rec.a = Date.now() + HOT_MS; rec.s = Date.now() + SPIKE_MS; }
+        if (old.w != null && old.mn > 0 && old.t > 0 && rec.mn >= old.mn * 3 && rec.mn >= 0.2) { rec.a = Date.now() + HOT_MS; rec.s = Date.now() + SPIKE_MS; }
       }
     } else if (!sj.total) rec.n = old.n;
     out.items[base] = rec;

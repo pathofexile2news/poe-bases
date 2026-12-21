@@ -57,7 +57,7 @@ async function main() {
   const room = () => searches < MAX_SEARCH && Date.now() - t0 < MAX_MS;
   const search = async (base, filt) => {
     searches++;
-    const q = { query: { status: { option: "online" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } } } }, sort: { price: "asc" } };
+    const q = { query: { status: { option: "available" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } } } }, sort: { price: "asc" } };
     return fetch("https://www.pathofexile.com/api/trade2/search/" + encodeURIComponent(st.league), { method: "POST", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(q) });
   };
   const fetchLots = (sj) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(0, 10).join(",") + "?query=" + sj.id, { headers: hdr });

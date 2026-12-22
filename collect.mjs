@@ -11,8 +11,8 @@ const EVERY = { S: 3600e3, A: 3 * 3600e3, B: 6 * 3600e3, C: 24 * 3600e3 };
 const HOT_MS = 3 * 86400e3, SPIKE_MS = 6 * 3600e3;
 const ILVL = 82, LOW = [81, 80], LOW_EVERY = 24 * 3600e3, LOW_PER_RUN = 3;
 const PER_RUN = 40, PAUSE = 3500, MAX_MS = 8 * 60e3, MAX_SEARCH = 36;
-// окна «выставлено на торговле»: сначала последний час, если лотов меньше MINLOTS — сутки, потом без ограничения
-const WIN = ["1hour", "1day", null], MINLOTS = 3;
+// окна «выставлено на торговле»: сначала последние 12 часов, если лотов меньше MINLOTS — без ограничения. c — код окна в записи (0 час, 1 сутки: старые записи; 2 всё; 3 за 12 часов)
+const WIN = [{ o: "12hours", c: 3 }, { o: null, c: 2 }], MINLOTS = 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const tier = (v, now) => (v.s && now < v.s ? "S" : v.a && now < v.a ? "A" : v.n === 0 || v.bad ? "C" : "B");
@@ -121,28 +121,28 @@ async function main() {
     if (!room()) break;
     const old = out.items[base] || st.items[base] || {};
     const soon = () => Date.now() - 0.8 * EVERY[tier(old, Date.now())];
-    // лестница окон: час → сутки → всё; берём первое, где лотов не меньше MINLOTS
+    // лестница окон: 12 часов → всё; берём первое, где лотов не меньше MINLOTS
     let best = null, r429 = null, hard = null, stopW = false;
     for (let w = 0; w < WIN.length; w++) {
-      if (WIN[w] && !winOK) continue;
+      if (WIN[w].o && !winOK) continue;
       if (best && (!room() || stopW)) break;
-      const r = await search(base, { min: ILVL }, WIN[w]);
+      const r = await search(base, { min: ILVL }, WIN[w].o);
       if (r.status === 429) { r429 = r; break; }
-      if (r.status === 400 && WIN[w]) { codeOf(400); winOK = false; await pause(); continue; }
+      if (r.status === 400 && WIN[w].o) { codeOf(400); winOK = false; await pause(); continue; }
       if (!r.ok) { hard = r; break; }
       const j = await r.json();
-      best = { sr: r, sj: j, w };
+      best = { sr: r, sj: j, w, c: WIN[w].c };
       stopW = check(r.headers);
-      if ((j.total || 0) >= MINLOTS || !WIN[w]) break;
+      if ((j.total || 0) >= MINLOTS || !WIN[w].o) break;
       await pause();
     }
     if (r429) { limited429(r429); break; }
     if (hard && hard.status === 400) { out.items[base] = { ...old, t: Date.now(), bad: Date.now() }; await pause(); continue; }
     if (!best) { if (hard) codeOf(hard.status); out.items[base] = { ...old, t: soon() }; await pause(); continue; }
     // лестница оборвалась (лимит/время) на узком окне без лотов: это не «лотов нет», результат не принимаем
-    if (best.w < 2 && !(best.sj.total > 0)) { out.items[base] = { ...old, t: soon() }; if (stopW) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; break; } continue; }
+    if (best.w < WIN.length - 1 && !(best.sj.total > 0)) { out.items[base] = { ...old, t: soon() }; if (stopW) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; break; } continue; }
     const sj = best.sj;
-    const rec = { ...old, n: sj.total || 0, t: Date.now(), w: best.w };
+    const rec = { ...old, n: sj.total || 0, t: Date.now(), w: best.c };
     delete rec.bad;
     let stop = stopW, okData = !sj.total;
     if (sj.id && sj.total && !stop) {
@@ -161,14 +161,14 @@ async function main() {
       rec.u = Date.now();
       if (rec.mn != null && sj.total) {
         // старая история была по минимальной цене: при переходе на медиану начинаем заново
-        const dy = Math.floor(Date.now() / 86400e3), h = (old.w == null ? [] : (old.h || [])).filter((e) => e[0] > dy - 8);
+        const dy = Math.floor(Date.now() / 86400e3), h = (old.w == null || old.w < 2 ? [] : (old.h || [])).filter((e) => e[0] > dy - 8);
         if (h.length && h[h.length - 1][0] === dy) h[h.length - 1][1] = rec.mn; else h.push([dy, rec.mn]);
         rec.h = h;
       }
       if (!sj.total) { rec.mn = null; rec.md = null; rec.c = 0; }
       if (rec.mn != null) {
         if (rec.mn >= 1) rec.a = Date.now() + HOT_MS;
-        if (old.w != null && old.mn > 0 && old.t > 0 && rec.mn >= old.mn * 3 && rec.mn >= 0.2) { rec.a = Date.now() + HOT_MS; rec.s = Date.now() + SPIKE_MS; }
+        if (old.w >= 2 && old.mn > 0 && old.t > 0 && rec.mn >= old.mn * 3 && rec.mn >= 0.2) { rec.a = Date.now() + HOT_MS; rec.s = Date.now() + SPIKE_MS; }
       }
     } else if (!sj.total) rec.n = old.n;
     out.items[base] = rec;

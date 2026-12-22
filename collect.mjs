@@ -67,10 +67,12 @@ async function main() {
   const prices = async (fr, rec) => {
     const ps = [];
     for (const x of (await fr.json()).result || []) {
-      const p = x && x.listing && x.listing.price, rt = p && (p.currency === "divine" ? 1 : rates[p.currency]);
-      if (p && rt && p.amount > 0) ps.push(p.amount / rt);
       const ic = x && x.item && x.item.icon;
       if (rec && ic && !rec.i) rec.i = String(ic).replace(/^https:\/\/web\.poecdn\.com\/gen\/image\//, "");
+      // помазанные (anoint) амулеты стоят по цене пассива, а не базы: такие лоты в цену не берём
+      if (x && x.item && /Allocates /.test(JSON.stringify(x.item))) { out.codes["skip anoint"] = (out.codes["skip anoint"] || 0) + 1; continue; }
+      const p = x && x.listing && x.listing.price, rt = p && (p.currency === "divine" ? 1 : rates[p.currency]);
+      if (p && rt && p.amount > 0) ps.push(p.amount / rt);
     }
     return ps.sort((x, y) => x - y);
   };

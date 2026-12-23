@@ -63,10 +63,12 @@ async function main() {
     if (idx) q.query.filters.trade_filters = { filters: { indexed: { option: idx } } };
     return fetch("https://www.pathofexile.com/api/trade2/search/" + encodeURIComponent(st.league), { method: "POST", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(q) });
   };
-  const fetchLots = (sj) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(0, 10).join(",") + "?query=" + sj.id, { headers: hdr });
+  const fetchLots = (sj, from = 0) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(from, from + 10).join(",") + "?query=" + sj.id, { headers: hdr });
   const prices = async (fr, rec) => {
     const ps = [];
+    let seen = 0;
     for (const x of (await fr.json()).result || []) {
+      seen++;
       const ic = x && x.item && x.item.icon;
       if (rec && ic && !rec.i) rec.i = String(ic).replace(/^https:\/\/web\.poecdn\.com\/gen\/image\//, "");
       // помазанные (anoint) амулеты стоят по цене пассива, а не базы: такие лоты в цену не берём
@@ -74,6 +76,7 @@ async function main() {
       const p = x && x.listing && x.listing.price, rt = p && (p.currency === "divine" ? 1 : rates[p.currency]);
       if (p && rt && p.amount > 0) ps.push(p.amount / rt);
     }
+    ps.seen = seen;
     return ps.sort((x, y) => x - y);
   };
   const limited429 = (resp) => { const ra = Number(resp.headers.get("retry-after")) || 60; out.until = Date.now() + Math.min(ra, 7200) * 1000; check(resp.headers); out.why = "GGG 429, retry-after " + resp.headers.get("retry-after") + " | " + (resp.headers.get("x-rate-limit-policy") || "?") + " | " + raw; };
@@ -148,15 +151,24 @@ async function main() {
     delete rec.bad;
     let stop = stopW, okData = !sj.total;
     if (sj.id && sj.total && !stop) {
-      await pause();
-      const fr = await fetchLots(sj);
-      if (fr.status === 429) { limited429(fr); out.items[base] = { ...old, t: soon() }; break; }
-      if (fr.ok) {
-        const ps = await prices(fr, rec);
-        // главная цена mn = медиана до 10 самых дешёвых лотов окна (выбросы не влияют), md = самый дешёвый лот
-        if (ps.length) { rec.c = ps.length; rec.md = Number(ps[0].toPrecision(4)); rec.mn = Number(median(ps).toPrecision(4)); okData = true; }
+      // берём лоты пачками по 10; если среди них мало простых (помазанные пропускаем), берём следующую пачку, всего до 30 лотов
+      let all = [], seen = 0, page = 0, bad = false, r429b = false;
+      for (; page < 3 && page * 10 < sj.result.length; page++) {
+        await pause();
+        const fr = await fetchLots(sj, page * 10);
+        if (fr.status === 429) { limited429(fr); out.items[base] = { ...old, t: soon() }; r429b = true; break; }
+        if (!fr.ok) { codeOf(fr.status); bad = true; break; }
+        const pp = await prices(fr, rec);
+        seen += pp.seen; all = all.concat(pp);
         stop = stop || check(fr.headers);
-      } else codeOf(fr.status);
+        if (all.length >= 3 || stop) break;
+      }
+      if (r429b) break;
+      all.sort((x, y) => x - y);
+      const ps = all.slice(0, 10), done = !(page < 3 && page * 10 < sj.result.length);
+      // главная цена mn = медиана до 10 самых дешёвых лотов окна (выбросы не влияют), md = самый дешёвый лот
+      if (ps.length) { rec.c = ps.length; rec.md = Number(ps[0].toPrecision(4)); rec.mn = Number(median(ps).toPrecision(4)); okData = true; }
+      else if (!bad && done && seen > 0) { rec.n = 0; rec.mn = null; rec.md = null; rec.c = 0; okData = true; } // все проверенные лоты помазанные: простых лотов нет, цену не показываем
     }
     if (!okData && sj.total) rec.t = soon();
     if (okData) {

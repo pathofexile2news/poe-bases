@@ -17,7 +17,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const tier = (v, now) => (v.s && now < v.s ? "S" : v.a && now < v.a ? "A" : v.n === 0 || v.bad ? "C" : "B");
 // цена по лотам (отсортированы по возрастанию, до 10): первый лот, у которого следующий не дороже его в 1,5 раза («пара рядом»); одиночные заниженные лоты отбрасываем; нет пары — второй по дешевизне
-const pairPrice = (a) => { for (let i = 0; i < a.length - 1; i++) if (a[i + 1] <= a[i] * 1.5) return a[i]; return a.length > 1 ? a[1] : a[0]; };
+const pairPrice = (a) => { // a — цены по возрастанию. 7+ лотов: медиана 10 дешёвых, лоты дешевле её половины (демперы) отбрасываем, цена = самый дешёвый из оставшихся; меньше — «пара рядом»
+  if (a.length >= 7) { const t = a.slice(0, 10), m = t.length % 2 ? t[(t.length - 1) / 2] : (t[t.length / 2 - 1] + t[t.length / 2]) / 2; const k = t.filter((x) => x >= m * 0.5); if (k.length) return k[0]; }
+  for (let i = 0; i < a.length - 1; i++) if (a[i + 1] <= a[i] * 1.5) return a[i];
+  return a.length > 1 ? a[1] : a[0];
+};
 const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 
 // лимиты GGG: короткое окно (до 10 с) — просто ждём, более длинное занято на 80% — останавливаемся
@@ -61,7 +65,7 @@ async function main() {
   const room = () => searches < MAX_SEARCH && Date.now() - t0 < MAX_MS;
   const search = async (base, filt, status) => {
     searches++;
-    const q = { query: { status: { option: status || "available" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } } } }, sort: { price: "asc" } };
+    const q = { query: { status: { option: status || "available" }, type: base, stats: [{ type: "and", filters: [] }], filters: { type_filters: { filters: { rarity: { option: "normal" }, ilvl: filt } }, misc_filters: { filters: { corrupted: { option: "false" } } } } }, sort: { price: "asc" } };
     return fetch("https://www.pathofexile.com/api/trade2/search/" + encodeURIComponent(st.league), { method: "POST", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(q) });
   };
   const fetchLots = (sj, from = 0) => fetch("https://www.pathofexile.com/api/trade2/fetch/" + sj.result.slice(from, from + 10).join(",") + "?query=" + sj.id, { headers: hdr });
@@ -162,7 +166,7 @@ async function main() {
         const pp = await prices(fr, rec);
         seen += pp.seen; all = all.concat(pp);
         stop = stop || check(fr.headers);
-        if (all.length >= 3 || stop) break;
+        if (all.length >= 7 || stop) break;
       }
       if (r429b) break;
       all.sort((x, y) => x - y);

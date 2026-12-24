@@ -9,7 +9,7 @@ if (!WORKER || !KEY) { console.error("нет WORKER_URL / PUSH_KEY"); process.ex
 const UA = "PoEstatsBot/1.0 (price tracker for a Telegram channel, contact: pathofexile2news)";
 const EVERY = { S: 3600e3, A: 3 * 3600e3, B: 6 * 3600e3, C: 24 * 3600e3 };
 const HOT_MS = 3 * 86400e3, SPIKE_MS = 6 * 3600e3;
-const ILVL = 82, LOW = [81, 80], LOW_EVERY = 24 * 3600e3, LOW_PER_RUN = 3;
+const ILVL = 82;
 const PER_RUN = 40, PAUSE = 3500, MAX_MS = 8 * 60e3, MAX_SEARCH = 36;
 // статус лотов: сначала только «Instant Buyout» (securable: можно сразу выкупить, телепорт в убежище), если лотов меньше MINLOTS — все лоты (available). c — код в записи (0 час, 1 сутки, 2 всё, 3 за 12 часов: старые методы; 4 мгновенный выкуп, 5 все лоты: текущий)
 const WIN = [{ o: "securable", c: 4 }, { o: "available", c: 5 }], MINLOTS = 3;
@@ -87,37 +87,6 @@ async function main() {
   const limited429 = (resp) => { const ra = Number(resp.headers.get("retry-after")) || 60; out.until = Date.now() + Math.min(ra, 7200) * 1000; check(resp.headers); out.why = "GGG 429, retry-after " + resp.headers.get("retry-after") + " | " + (resp.headers.get("x-rate-limit-policy") || "?") + " | " + raw; };
   const codeOf = (c) => { out.codes["HTTP " + c] = (out.codes["HTTP " + c] || 0) + 1; };
   let stopAll = false;
-
-  // 1) дорогие базы: цена ilvl 81 и 80 (раз в сутки)
-  const lowDue = [];
-  for (const b of names) {
-    const v = st.items[b];
-    if (!v || v.bad || !(v.a > now) || !(v.mn >= 1)) continue;
-    for (const lv of LOW) { const r = (now - ((v.l && v.l[lv] && v.l[lv].t) || 0)) / LOW_EVERY; if (r >= 0.9) lowDue.push({ b, lv, r }); }
-  }
-  lowDue.sort((x, y) => y.r - x.r);
-  for (const { b, lv } of lowDue.slice(0, LOW_PER_RUN)) {
-    if (!room() || stopAll) break;
-    const rec = out.items[b] || { ...st.items[b] }, lo = { ...((rec.l || {})[lv] || {}) };
-    const save = () => { out.items[b] = { ...rec, l: { ...(rec.l || {}), [lv]: lo } }; };
-    const sr = await search(b, { min: lv, max: lv });
-    if (sr.status === 429) { limited429(sr); stopAll = true; break; }
-    lo.t = Date.now();
-    if (!sr.ok) { codeOf(sr.status); save(); await pause(); continue; }
-    const sj = await sr.json();
-    lo.n = sj.total || 0;
-    let stop = check(sr.headers), ok = !sj.total;
-    if (sj.id && sj.total && !stop) {
-      await pause();
-      const fr = await fetchLots(sj);
-      if (fr.status === 429) { limited429(fr); save(); stopAll = true; break; }
-      if (fr.ok) { const ps = await prices(fr, null); if (ps.length) { lo.mn = Number(ps[0].toPrecision(4)); ok = true; } stop = stop || check(fr.headers); }
-    }
-    if (ok) { lo.u = Date.now(); if (!sj.total) lo.mn = null; }
-    save();
-    if (stop) { out.until = Date.now() + 5 * 60000; out.why = out.why || "лимит окна GGG (80%): " + raw; stopAll = true; break; }
-    await pause();
-  }
 
   // 2) основной список: самые просроченные
   const due = names.map((b) => {
